@@ -16,7 +16,7 @@
 			productRefGroup = A10100000000000000000004;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (A10100000000000000000005);
+			targets = (A10100000000000000000005, B20100000000000000000001, B20200000000000000000001);
 		};
 		A10100000000000000000002 = {
 			isa = XCConfigurationList;
@@ -26,22 +26,23 @@
 		};
 		A10100000000000000000003 = {
 			isa = PBXGroup;
-			children = (A10100000000000000000008, A10100000000000000000004);
+			children = (A10100000000000000000008, B20000000000000000000001, B20100000000000000000002, B20200000000000000000002, A10100000000000000000004);
 			sourceTree = "<group>";
 		};
 		A10100000000000000000004 = {
 			isa = PBXGroup;
-			children = (A10100000000000000000009);
+			children = (A10100000000000000000009, B20100000000000000000003, B20200000000000000000003);
 			name = Products;
 			sourceTree = "<group>";
 		};
 		A10100000000000000000005 = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A1010000000000000000000A;
-			buildPhases = (A1010000000000000000000B, A1010000000000000000000C, A1010000000000000000000D);
-			fileSystemSynchronizedGroups = (A10100000000000000000008);
-			name = "RAW-CAM";
-			productName = "RAW-CAM";
+			buildPhases = (A1010000000000000000000B, A1010000000000000000000C, A1010000000000000000000D, B20100000000000000000009, B20200000000000000000009);
+			dependencies = (B2010000000000000000000B, B2020000000000000000000B);
+			fileSystemSynchronizedGroups = (A10100000000000000000008, B20000000000000000000001);
+			name = RAW;
+			productName = RAW;
 			productReference = A10100000000000000000009;
 			productType = "com.apple.product-type.application";
 		};
@@ -57,13 +58,14 @@
 		};
 		A10100000000000000000008 = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (B2020000000000000000000D);
 			path = "RAW-CAM";
 			sourceTree = "<group>";
 		};
 		A10100000000000000000009 = {
 			isa = PBXFileReference;
 			explicitFileType = wrapper.application;
-			path = "RAW-CAM.app";
+			path = RAW.app;
 			sourceTree = BUILT_PRODUCTS_DIR;
 		};
 		A1010000000000000000000A = {
@@ -89,6 +91,132 @@
 			buildSettings = {};
 			name = Release;
 		};
+		B20000000000000000000001 = { isa = PBXFileSystemSynchronizedRootGroup; path = RAWIntent; sourceTree = "<group>"; };
+		B20100000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B20100000000000000000006;
+			buildPhases = (B20100000000000000000004, B20100000000000000000005);
+			fileSystemSynchronizedGroups = (B20000000000000000000001, B20100000000000000000002);
+			name = RAWControl;
+			productName = RAWControl;
+			productReference = B20100000000000000000003;
+			productType = "com.apple.product-type.app-extension";
+		};
+		B20100000000000000000002 = { isa = PBXFileSystemSynchronizedRootGroup; exceptions = (B2010000000000000000000D); path = RAWControl; sourceTree = "<group>"; };
+		B20100000000000000000003 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = RAWControl.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20100000000000000000004 = { isa = PBXSourcesBuildPhase; files = (); };
+		B20100000000000000000005 = { isa = PBXResourcesBuildPhase; files = (); };
+		B20100000000000000000006 = { isa = XCConfigurationList; buildConfigurations = (B20100000000000000000007, B20100000000000000000008); defaultConfigurationName = Release; };
+		B20100000000000000000007 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A10100000000000000000008;
+			baseConfigurationReferenceRelativePath = "App.xcconfig";
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
+				INFOPLIST_FILE = RAWControl/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "RAW Camera";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.jackmerrell.rawcam.control;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		B20100000000000000000008 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A10100000000000000000008;
+			baseConfigurationReferenceRelativePath = "App.xcconfig";
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
+				INFOPLIST_FILE = RAWControl/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "RAW Camera";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.jackmerrell.rawcam.control;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		B20100000000000000000009 = {
+			isa = PBXCopyFilesBuildPhase;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (B2010000000000000000000A);
+			name = "Embed Controls";
+		};
+		B2010000000000000000000A = { isa = PBXBuildFile; fileRef = B20100000000000000000003; settings = { ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+		B2010000000000000000000B = { isa = PBXTargetDependency; target = B20100000000000000000001; targetProxy = B2010000000000000000000C; };
+		B2010000000000000000000C = { isa = PBXContainerItemProxy; containerPortal = A10100000000000000000001; proxyType = 1; remoteGlobalIDString = B20100000000000000000001; remoteInfo = RAWControl; };
+		B2010000000000000000000D = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; membershipExceptions = (Info.plist); target = B20100000000000000000001; };
+		B20200000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B20200000000000000000006;
+			buildPhases = (B20200000000000000000004, B20200000000000000000005);
+			fileSystemSynchronizedGroups = (A10100000000000000000008, B20000000000000000000001, B20200000000000000000002);
+			name = RAWLockCamera;
+			productName = RAWLockCamera;
+			productReference = B20200000000000000000003;
+			productType = "com.apple.product-type.extensionkit-extension";
+		};
+		B20200000000000000000002 = { isa = PBXFileSystemSynchronizedRootGroup; exceptions = (B2020000000000000000000E); path = RAWLockCamera; sourceTree = "<group>"; };
+		B20200000000000000000003 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = RAWLockCamera.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20200000000000000000004 = { isa = PBXSourcesBuildPhase; files = (); };
+		B20200000000000000000005 = { isa = PBXResourcesBuildPhase; files = (); };
+		B20200000000000000000006 = { isa = XCConfigurationList; buildConfigurations = (B20200000000000000000007, B20200000000000000000008); defaultConfigurationName = Release; };
+		B20200000000000000000007 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A10100000000000000000008;
+			baseConfigurationReferenceRelativePath = "App.xcconfig";
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				INFOPLIST_FILE = RAWLockCamera/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "RAW Camera";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.jackmerrell.rawcam.lockcamera;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LOCKED_CAMERA_EXTENSION";
+			};
+			name = Debug;
+		};
+		B20200000000000000000008 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReferenceAnchor = A10100000000000000000008;
+			baseConfigurationReferenceRelativePath = "App.xcconfig";
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = "";
+				INFOPLIST_FILE = RAWLockCamera/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "RAW Camera";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = NO;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = com.jackmerrell.rawcam.lockcamera;
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) LOCKED_CAMERA_EXTENSION";
+			};
+			name = Release;
+		};
+		B20200000000000000000009 = {
+			isa = PBXCopyFilesBuildPhase;
+			dstPath = "$(EXTENSIONS_FOLDER_PATH)";
+			dstSubfolderSpec = 16;
+			files = (B2020000000000000000000A);
+			name = "Embed Locked Camera";
+		};
+		B2020000000000000000000A = { isa = PBXBuildFile; fileRef = B20200000000000000000003; settings = { ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+		B2020000000000000000000B = { isa = PBXTargetDependency; target = B20200000000000000000001; targetProxy = B2020000000000000000000C; };
+		B2020000000000000000000C = { isa = PBXContainerItemProxy; containerPortal = A10100000000000000000001; proxyType = 1; remoteGlobalIDString = B20200000000000000000001; remoteInfo = RAWLockCamera; };
+		B2020000000000000000000D = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; membershipExceptions = (App.xcconfig, LockedPhotoImporter.swift, Settings.bundle); target = B20200000000000000000001; };
+		B2020000000000000000000E = { isa = PBXFileSystemSynchronizedBuildFileExceptionSet; membershipExceptions = (Info.plist); target = B20200000000000000000001; };
 	};
 	rootObject = A10100000000000000000001;
 }

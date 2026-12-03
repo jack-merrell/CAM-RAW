@@ -1,20 +1,50 @@
 import AVKit
+import LockedCameraCapture
 import Photos
 import SwiftUI
 
+#if !LOCKED_CAMERA_EXTENSION
 @main
-struct RawCamApp: App {
+struct RawApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var importError: String?
+
     var body: some Scene {
         WindowGroup {
             CameraScreen()
                 .preferredColorScheme(.dark)
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    let defaults = UserDefaults.standard
+                    let context = OpenRawCameraIntent.AppContext(
+                        showsGrid: defaults.object(forKey: "showsGrid") as? Bool ?? true,
+                        photographerCredit: defaults.string(forKey: "photographerCredit")?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    try? await OpenRawCameraIntent.updateAppContext(context)
+                }
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    await LockedPhotoImporter.shared.monitor { importError = $0 }
+                }
+                .alert("Lock Screen Photos", isPresented: Binding(
+                    get: { importError != nil }, set: { if !$0 { importError = nil } }
+                )) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(importError ?? "")
+                }
         }
     }
 }
+#endif
 
 struct CameraScreen: View {
-    @StateObject private var camera = CameraModel()
+    @StateObject private var camera: CameraModel
     @StateObject private var photoLocation = PhotoLocation()
+    let lockedSession: LockedCameraCaptureSession?
+    @AppStorage("showsGrid") private var showsGrid = true
+    @State private var lockedGrid = true
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,6 +55,11 @@ struct CameraScreen: View {
     @State private var draggingSettings = false
     @State private var settingsGeometry = SettingsGeometry()
     @State private var showsShutterConfirmation = false
+    @State private var isPreviewing = false
+    @State private var previewTimedOut = false
+    @State private var previewRetry = 0
+    @State private var focusDialIsDragging = false
+    @State private var controlRotation: Angle = .zero
     @ScaledMetric(relativeTo: .caption2) private var focusEndpointHeight: CGFloat = 9
     @ScaledMetric(relativeTo: .caption2) private var dialHeight: CGFloat = 46
 
@@ -40,43 +75,66 @@ struct CameraScreen: View {
     private var state: CameraState { camera.state }
     private var lensApertureRange: ClosedRange<Float>? { state.controls?.apertureRange }
     private var showsControls: Bool { settingsExpansion > 0.5 }
+    private var isSideways: Bool { controlRotation != .zero }
+    private var waitingForPreview: Bool {
+        scenePhase == .active && !isPreviewing && (state.status == .starting || state.status == .ready)
+    }
+
+    init(lockedSession: LockedCameraCaptureSession? = nil) {
+        self.lockedSession = lockedSession
+        _camera = StateObject(wrappedValue: CameraModel(lockedCaptureFolder: lockedSession?.sessionContentURL))
+    }
 
     var body: some View {
-        GeometryReader { geometry in
-            let landscape = geometry.size.width > geometry.size.height
-            if landscape {
-                HStack(spacing: 12) {
-                    viewfinder(landscape: true)
-                    cameraControls(maxAdjustmentHeight: max(80, geometry.size.height - shutterDiameter - 95))
-                        .frame(width: 288)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                        .zIndex(1)
-                }
-                .padding(.trailing, 12)
-            } else {
-                VStack(spacing: 8 - 5 * settingsExpansion) {
-                    viewfinder(landscape: false)
-                    cameraControls(maxAdjustmentHeight: nil)
-                        .padding(.horizontal, 14)
-                        .zIndex(1)
-                }
-                .padding(.bottom, 4)
-            }
+        VStack(spacing: 5) {
+            viewfinder
+            cameraControls
+                .padding(.horizontal, 14)
+                .zIndex(1)
+        }
+        .padding(.bottom, 4)
+        .statusBarHidden(isSideways)
+        .onAppear {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            updateControlRotation()
+        }
+        .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            updateControlRotation()
         }
         .animation(reduceMotion || !showsControls || draggingSettings ? nil : settingsMotion,
                    value: lensApertureRange != nil)
         .background(background.ignoresSafeArea())
+        .contentShape(Rectangle())
+        .gesture(SettingsPanGesture(onDrag: state.controls == nil ? nil : handleSettingsDrag))
         .tint(accent)
-        .onCameraCaptureEvent(isEnabled: scenePhase == .active && state.canShoot) { event in
-            if event.phase == .ended {
-                shoot()
-            }
-        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             // Permission prompts make the scene inactive.
-            photoLocation.setActive(phase == .active)
-            if phase == .active { camera.setActive(true) }
-            if phase == .background { camera.setActive(false) }
+            if lockedSession == nil { photoLocation.setActive(phase == .active) }
+            if phase == .active {
+                previewTimedOut = false
+                camera.setActive(true)
+            }
+            if phase == .background {
+                focusDialIsDragging = false
+                camera.setActive(false)
+            }
+        }
+        .task(id: waitingForPreview ? previewRetry : nil) {
+            guard waitingForPreview else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            camera.restartPreview()
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            previewTimedOut = true
+        }
+        .task {
+            guard lockedSession != nil else { return }
+            camera.setActive(true)
+            guard let context = try? await OpenRawCameraIntent.appContext else { return }
+            lockedGrid = context.showsGrid
+            camera.setLockedPhotographerCredit(context.photographerCredit)
         }
         .task(id: state.status) {
             guard case .saved = state.status else {
@@ -87,10 +145,11 @@ struct CameraScreen: View {
             try? await Task.sleep(for: .milliseconds(320))
             if !Task.isCancelled { showsShutterConfirmation = false }
         }
-        .confirmationDialog("Discard this unsaved DNG?", isPresented: $confirmDiscard, titleVisibility: .visible) {
-            Button("Discard DNG", role: .destructive, action: camera.discardUnsavedShot)
+        .confirmationDialog("Discard this unsaved photo?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard photo", role: .destructive, action: camera.discardUnsavedShot)
         }
-        .alert("Photos couldn’t be opened", isPresented: $photosLaunchFailed) {
+        .alert(lockedSession == nil ? "Photos couldn’t be opened" : "RAW couldn’t be opened",
+               isPresented: $photosLaunchFailed) {
             Button("OK", role: .cancel) {}
         }
         .alert("Location access is off", isPresented: $locationAccessBlocked) {
@@ -101,18 +160,48 @@ struct CameraScreen: View {
         }
     }
 
-    private func viewfinder(landscape: Bool) -> some View {
+    private func updateControlRotation() {
+        let angle: Angle
+        switch UIDevice.current.orientation {
+        case .portrait: angle = .zero
+        case .landscapeLeft: angle = .degrees(90)
+        case .landscapeRight: angle = .degrees(-90)
+        default: return
+        }
+        guard angle != controlRotation else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            controlRotation = angle
+        }
+    }
+
+    private var viewfinder: some View {
         GeometryReader { geometry in
-            let ratio: CGFloat = landscape ? 4.0 / 3 : 3.0 / 4
+            let ratio: CGFloat = 3.0 / 4
             let width = min(geometry.size.width, geometry.size.height * ratio)
             ZStack {
                 CameraPreview(session: camera.session, device: state.device, framing: camera.framing,
+                              showsGrid: lockedSession == nil ? showsGrid : lockedGrid,
                               showsLevel: scenePhase == .active && state.device != nil && state.status != .interrupted,
+                              magnifiesFocus: focusDialIsDragging && showsControls && !draggingSettings && state.canAdjust,
+                              lastTapFocusPoint: state.lastTapFocusPoint, reduceMotion: reduceMotion,
                               canFocus: state.canAdjust, onFocus: camera.focus,
-                              onSettingsDrag: state.controls == nil ? nil : handleSettingsDrag)
+                              onPreviewingChanged: { previewing in
+                                  isPreviewing = previewing
+                                  if previewing { previewTimedOut = false }
+                              },
+                              configureFocusPreview: camera.setFocusPreview)
+                    .onCameraCaptureEvent(isEnabled: lockedSession != nil || (scenePhase == .active && state.canShoot)) { event in
+                        if event.phase == .ended && state.canShoot && !waitingForPreview { shoot() }
+                    }
                     .opacity(state.device == nil ? 0 : 1)
-                if state.status != .starting, state.device == nil || state.status == .interrupted {
+                if state.device == nil, state.status != .starting, state.status != .interrupted {
                     cameraMessage
+                        .frame(maxWidth: isSideways ? 220 : nil)
+                        .rotationEffect(controlRotation)
+                } else if isSideways {
+                    statusLine
+                        .frame(maxWidth: 240)
+                        .rotationEffect(controlRotation)
                 }
             }
             .frame(width: width, height: max(width / ratio, 0))
@@ -132,9 +221,6 @@ struct CameraScreen: View {
             if state.status == .cameraPermission {
                 Text("Camera access is off").font(CameraTypography.headline)
                 Button("Open Settings", action: showSettings).buttonStyle(.glass)
-            } else if state.status == .interrupted {
-                Text("Camera interrupted").font(CameraTypography.headline)
-                Button("Retry camera") { camera.setActive(true) }.buttonStyle(.glass)
             } else {
                 Text("Bayer RAW unavailable").font(CameraTypography.headline)
                 #if targetEnvironment(simulator)
@@ -151,13 +237,13 @@ struct CameraScreen: View {
         .multilineTextAlignment(.center)
     }
 
-    private func cameraControls(maxAdjustmentHeight: CGFloat?) -> some View {
+    private var cameraControls: some View {
         VStack(spacing: 8) {
             if let controls = state.controls {
                 let shape = RoundedRectangle(cornerRadius: controlPillHeight / 2)
-                SettingsCardLayout(expansion: settingsExpansion) {
+                SettingsCardLayout(expansion: settingsExpansion, readoutHeight: controlPillHeight) {
                     GlassEffectContainer(spacing: 8) {
-                        adjustmentPanel(controls, maxHeight: maxAdjustmentHeight)
+                        adjustmentPanel(controls)
                     }
                     .frame(maxWidth: .infinity)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
@@ -170,7 +256,6 @@ struct CameraScreen: View {
                 }
                 .clipShape(shape)
                 .contentShape(shape)
-                .gesture(SettingsPanGesture(onDrag: handleSettingsDrag))
                 .glassEffect(.regular.interactive(), in: shape)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                     settingsGeometry.cardHeight = $0
@@ -197,7 +282,7 @@ struct CameraScreen: View {
         case .ended(let velocity):
             guard draggingSettings else { return }
             let speed = -velocity / settingsGeometry.travel
-            let open = settingsExpansion + speed * 0.16 >= 0.5
+            let open = settingsExpansion + speed * 0.19 >= 0.5
             settleSettings(open: open, speed: speed)
         case .cancelled:
             guard draggingSettings else { return }
@@ -206,10 +291,11 @@ struct CameraScreen: View {
     }
 
     private func settleSettings(open: Bool, speed: CGFloat = 0) {
+        if !open { focusDialIsDragging = false }
         let target: CGFloat = open ? 1 : 0
         let remaining = target - settingsExpansion
-        let velocity = remaining == 0 ? 0 : min(max(speed / remaining, 0), 1)
-        withAnimation(reduceMotion ? nil : .interpolatingSpring(duration: 0.3, bounce: 0.02,
+        let velocity = abs(remaining) < 0.01 ? 0 : min(max(speed / remaining, -3), 5)
+        withAnimation(reduceMotion ? nil : .interpolatingSpring(duration: 0.27, bounce: 0.04,
                                                               initialVelocity: Double(velocity))) {
             settingsExpansion = target
             draggingSettings = false
@@ -221,41 +307,68 @@ struct CameraScreen: View {
         let shutter = shutterLabel(exposure.duration)
         let iso = isoLabel(exposure.iso)
         let aperture = apertureLabel(exposure.aperture)
-        var accessibilitySummary = "\(shutter), \(iso), \(aperture)"
-        if state.exposureIsLocked { accessibilitySummary += ", exposure locked" }
+        let locationEnabled = lockedSession == nil && photoLocation.isEnabled
+        var accessibilitySummary = "\(state.photoFormat.title), \(shutter), \(iso), \(aperture)"
         if state.flashEnabled { accessibilitySummary += state.flashAvailable ? ", flash on" : ", flash on, unavailable" }
+        if locationEnabled { accessibilitySummary += ", photo location on" }
+        if state.exposureIsLocked { accessibilitySummary += ", exposure locked" }
         return Button {
             settleSettings(open: !showsControls)
         } label: {
-            HStack(spacing: 7) {
-                if state.exposureIsLocked {
-                    Image(systemName: "lock.fill")
-                        .foregroundStyle(accent)
-                }
-                Text(shutter)
-                Text(iso)
-                Text(aperture)
+            HStack(spacing: 12) {
+                readoutText(state.photoFormat.label)
+                    .foregroundStyle(accent)
                 if state.flashEnabled {
                     Image(systemName: "bolt.fill")
                         .foregroundStyle(state.flashAvailable ? accent : .secondary)
+                        .rotationEffect(controlRotation)
                         .accessibilityHidden(true)
                 }
+                if locationEnabled {
+                    Image(systemName: "location.fill")
+                        .foregroundStyle(accent)
+                        .rotationEffect(controlRotation)
+                        .accessibilityHidden(true)
+                }
+                if state.exposureIsLocked {
+                    Image(systemName: "lock.fill")
+                        .foregroundStyle(accent)
+                        .rotationEffect(controlRotation)
+                        .accessibilityHidden(true)
+                }
+                Group {
+                    readoutText(shutter)
+                    readoutText(iso)
+                    readoutText(aperture)
+                }
+                .foregroundStyle(state.exposureIsLocked ? accent : .white)
                 Image(systemName: "chevron.up")
                     .font(.system(size: 8, weight: .semibold))
-                    .rotationEffect(.degrees(Double(settingsExpansion) * 180))
+                    .rotationEffect(.degrees(Double(settingsExpansion) * 180) + controlRotation)
+                    .foregroundStyle(accent)
+                    .opacity(0.6 + 0.4 * settingsExpansion)
             }
             .font(CameraTypography.control)
-            .foregroundStyle(showsControls ? accent : .primary)
+            .foregroundStyle(.primary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .frame(height: controlPillHeight)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: state.flashEnabled)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: locationEnabled)
         .accessibilityLabel(showsControls ? "Hide camera settings" : "Show camera settings")
         .accessibilityValue(accessibilitySummary)
+    }
+
+    private func readoutText(_ value: String) -> some View {
+        Text(value)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(width: isSideways ? controlPillHeight - 5 : nil)
+            .rotationEffect(controlRotation)
     }
 
     @ViewBuilder
@@ -268,6 +381,7 @@ struct CameraScreen: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .padding(.horizontal, 4)
+                    .rotationEffect(controlRotation)
                     .frame(width: controlPillHeight, height: controlPillHeight)
                     .background { Circle().fill(accent.opacity(0.16)).padding(3) }
                     .contentShape(.circle)
@@ -281,25 +395,11 @@ struct CameraScreen: View {
         }
     }
 
-    private func adjustmentPanel(_ controls: LensControls, maxHeight: CGFloat?) -> some View {
-        let verticalPadding: CGFloat = 12
-        return Group {
-            if let maxHeight {
-                let contentHeight = maxHeight - 2 * verticalPadding
-                ViewThatFits(in: .vertical) {
-                    adjustmentRows(controls).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { adjustmentRows(controls) }
-                        .frame(height: contentHeight)
-                        .clipped()
-                }
-                .frame(maxHeight: contentHeight)
-            } else {
-                adjustmentRows(controls)
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, verticalPadding)
-        .disabled(!state.canAdjust)
+    private func adjustmentPanel(_ controls: LensControls) -> some View {
+        adjustmentRows(controls)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 12)
+            .disabled(!state.canAdjust)
     }
 
     private func adjustmentRows(_ controls: LensControls) -> some View {
@@ -307,9 +407,10 @@ struct CameraScreen: View {
         return VStack(spacing: 8) {
             SettingsToolbar(
                 state: state, controls: controls, camera: camera,
+                isLockedCapture: lockedSession != nil,
                 locationEnabled: photoLocation.isEnabled,
                 toggleLocation: { locationAccessBlocked = !photoLocation.toggle() },
-                accent: accent, controlPillHeight: controlPillHeight
+                accent: accent, controlPillHeight: controlPillHeight, rotation: controlRotation
             )
                 .padding(.horizontal, 9)
 
@@ -345,7 +446,8 @@ struct CameraScreen: View {
                                 range: 0...1,
                                 reading: state.focus.map { "Manual focus, position \(String(format: "%.2f", $0))" } ?? "Autofocus",
                                 resetLabel: "Return to autofocus", onReset: camera.useAutoFocus,
-                                accessibilityHint: "Lower values focus nearer. Higher values focus farther.")
+                                accessibilityHint: "Lower values focus nearer. Higher values focus farther.",
+                                onEditingChanged: { focusDialIsDragging = $0 })
                 }
             }
             if let range = controls.apertureRange {
@@ -361,52 +463,63 @@ struct CameraScreen: View {
     }
 
     private func evLabel(_ value: Double) -> String {
-        String(format: "%+.1f", abs(value) < 0.05 ? 0 : value)
+        let normalized: Double = abs(value) < 0.05 ? 0 : value
+        return String(format: "%+.1f", normalized)
     }
 
     private func control<Content: View>(reading: String, limits: (minimum: String, maximum: String)? = nil,
                                         endpoints: (near: String, far: String)? = nil,
                                         @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .bottom, spacing: 3) {
+        HStack(alignment: isSideways ? .center : .bottom, spacing: 3) {
             dialLimit(limits?.minimum, symbol: endpoints?.near, isMinimum: true)
+                .overlay(alignment: .leading) {
+                    if isSideways {
+                        dialReading(reading)
+                            .frame(width: dialHeight - 4)
+                            .rotationEffect(controlRotation)
+                            .frame(width: 19)
+                    }
+                }
             content()
                 .frame(maxWidth: .infinity)
                 .frame(height: dialHeight)
                 .overlay(alignment: .top) {
-                    Text(reading)
-                        .font(CameraTypography.control)
-                        .lineLimit(1)
-                        .padding(.top, 5)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    if !isSideways { dialReading(reading).padding(.top, 5) }
                 }
             dialLimit(limits?.maximum, symbol: endpoints?.far, isMinimum: false)
         }
     }
 
+    private func dialReading(_ reading: String) -> some View {
+        Text(reading)
+            .font(CameraTypography.control)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     private func dialLimit(_ value: String?, symbol: String?, isMinimum: Bool) -> some View {
-        HStack(spacing: 4) {
-            if isMinimum {
-                Spacer(minLength: 0)
-                if let value { Text(value) }
-            }
-            if let symbol {
+        Group {
+            if let value {
+                Text(value)
+                    .font(CameraTypography.control)
+                    .foregroundStyle(.secondary.opacity(0.7))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(width: isSideways ? dialHeight - 4 : nil)
+            } else if let symbol {
                 Image(systemName: symbol)
                     .resizable()
                     .scaledToFit()
                     .frame(height: focusEndpointHeight)
                     .foregroundStyle(.secondary)
             }
-            if !isMinimum {
-                if let value { Text(value) }
-                Spacer(minLength: 0)
-            }
         }
-        .font(CameraTypography.control)
-        .foregroundStyle(.secondary.opacity(0.7))
-        .lineLimit(1)
-        .minimumScaleFactor(0.75)
-        .frame(width: dialGutterWidth, height: CameraScale.trackHeight)
+        .rotationEffect(controlRotation)
+        .frame(width: isSideways ? 22 : nil)
+        .frame(width: dialGutterWidth, height: CameraScale.trackHeight,
+               alignment: isMinimum ? .trailing : .leading)
         .accessibilityHidden(true)
     }
 
@@ -426,7 +539,7 @@ struct CameraScreen: View {
 
     private var shutterRow: some View {
         VStack(spacing: 4) {
-            statusLine
+            if !isSideways { statusLine }
             shutterButton
                 .frame(maxWidth: .infinity)
                 .overlay(alignment: .leading) { photosButton }
@@ -437,29 +550,53 @@ struct CameraScreen: View {
 
     private var photosButton: some View {
         Button {
+            if let lockedSession {
+                Task {
+                    do {
+                        try await lockedSession.openApplication(for: NSUserActivity(activityType: NSUserActivityTypeLockedCameraCapture))
+                    } catch {
+                        photosLaunchFailed = true
+                    }
+                }
+                return
+            }
             guard let url = URL(string: "photos-redirect://") else { return }
             openURL(url) { accepted in photosLaunchFailed = !accepted }
         } label: {
-            Image(systemName: "photo.on.rectangle")
+            Image(systemName: lockedSession == nil ? "photo.on.rectangle" : "lock.open")
                 .font(controlFont.weight(.semibold))
+                .rotationEffect(controlRotation)
                 .frame(width: controlPillHeight, height: controlPillHeight)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
-        .disabled(state.status == .capturing)
-        .accessibilityLabel("Open Photos")
+        .disabled(state.status == .capturing || (lockedSession != nil && state.status == .saving))
+        .accessibilityLabel(lockedSession == nil ? "Open Photos" : "Open RAW")
     }
 
     private var shutterButton: some View {
+        let isInterrupted = state.status == .interrupted || (waitingForPreview && previewTimedOut)
         let busy = shutterProgress != nil
         let discDiameter = shutterDiameter - 10
         let ringDiameter = shutterDiameter - 5
-        let ringOpacity = state.status == .starting ? 0.42 : showsShutterConfirmation && !busy ? 0.8 : 0
-        return Button(action: shoot) {
+        let ringOpacity = !isInterrupted && (state.status == .starting || waitingForPreview)
+            ? 0.42 : showsShutterConfirmation && !busy ? 0.8 : 0
+        let discOpacity = isInterrupted ? 0.16 : busy ? 0.66 : state.canShoot ? 0.96 : 0.42
+        return Button {
+            if waitingForPreview && previewTimedOut {
+                previewTimedOut = false
+                previewRetry += 1
+                camera.restartPreview()
+            } else if isInterrupted {
+                camera.setActive(true)
+            } else {
+                shoot()
+            }
+        } label: {
             ZStack {
                 Circle()
-                    .fill(.white.opacity(busy ? 0.66 : state.canShoot ? 0.96 : 0.42))
+                    .fill(.white.opacity(discOpacity))
                     .frame(width: discDiameter, height: discDiameter)
                     .scaleEffect(busy && !reduceMotion ? 0.92 : 1)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: busy)
@@ -471,33 +608,42 @@ struct CameraScreen: View {
                     .animation(reduceMotion ? nil : .easeOut(duration: ringOpacity > 0 ? 0.1 : 0.28),
                                value: ringOpacity)
                     .accessibilityHidden(true)
+
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .rotationEffect(controlRotation)
+                    .foregroundStyle(accent)
+                    .opacity(isInterrupted ? 1 : 0)
+                    .accessibilityHidden(true)
             }
             .frame(width: shutterDiameter, height: shutterDiameter)
             .contentShape(.circle)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isInterrupted)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
-        .disabled(!state.canShoot)
-        .accessibilityLabel("Take RAW photo")
-        .accessibilityValue(shutterFeedback)
+        .disabled((!state.canShoot || waitingForPreview) && !isInterrupted)
+        .accessibilityLabel(isInterrupted ? "Retry camera" : "Take photo")
+        .accessibilityValue(isInterrupted ? "Camera interrupted" : shutterFeedback)
     }
 
     private var shutterProgress: String? {
-        switch state.status {
+        if waitingForPreview { return previewTimedOut ? nil : "Starting camera" }
+        return switch state.status {
         case .starting: "Starting camera"
         case .switching: "Changing lenses"
         case .switchingFormat: "Preparing Apple ProRAW"
         case .resetting: "Restoring camera settings"
         case .capturing: "Capturing"
-        case .saving: "Saving to Photos"
+        case .saving: lockedSession == nil ? "Saving to Photos" : "Saving photo"
         default: nil
         }
     }
 
     private var shutterFeedback: String {
         if let shutterProgress { return shutterProgress }
-        if case .saved(let photo) = state.status, showsShutterConfirmation {
-            return "\(photo.summary) saved to Photos"
+        if case .saved(let photo, let inPhotos) = state.status, showsShutterConfirmation {
+            return inPhotos ? "\(photo.summary) saved to Photos" : "\(photo.summary) saved. Open RAW to add it to Photos."
         }
         return ""
     }
@@ -513,12 +659,16 @@ struct CameraScreen: View {
                 .multilineTextAlignment(.center)
         case .failure(let message):
             Text(message).font(CameraTypography.message).multilineTextAlignment(.center)
+        case .saved(_, inPhotos: false):
+            Text("Open RAW to finish saving to Photos.")
+                .font(CameraTypography.message)
+                .multilineTextAlignment(.center)
         case .saveFailed(let message):
             VStack(spacing: 4) {
                 Text(message).font(CameraTypography.message).multilineTextAlignment(.center)
                 HStack {
                     Button("Retry save", action: camera.retrySave)
-                    if PHPhotoLibrary.authorizationStatus(for: .addOnly) == .denied {
+                    if lockedSession == nil, PHPhotoLibrary.authorizationStatus(for: .addOnly) == .denied {
                         Button("Settings", action: showSettings)
                     }
                     Button("Discard", role: .destructive) { confirmDiscard = true }
@@ -536,7 +686,7 @@ struct CameraScreen: View {
     }
 
     private func shoot() {
-        camera.shoot(location: scenePhase == .active ? photoLocation.locationForShot : nil)
+        camera.shoot(location: lockedSession == nil && scenePhase == .active ? photoLocation.locationForShot : nil)
     }
 
     private func shutterLabel(_ duration: Double) -> String {
@@ -562,10 +712,12 @@ private struct SettingsToolbar: View {
     let state: CameraState
     let controls: LensControls
     let camera: CameraModel
+    let isLockedCapture: Bool
     let locationEnabled: Bool
     let toggleLocation: () -> Void
     let accent: Color
     let controlPillHeight: CGFloat
+    let rotation: Angle
 
     private let controlFont = Font.caption2
 
@@ -575,9 +727,9 @@ private struct SettingsToolbar: View {
             settingsToolbarRow(compact: true)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    formatSwitch(compact: true)
+                    formatButton
                     flashSwitch
-                    locationSwitch
+                    if !isLockedCapture { locationSwitch }
                 }
                 HStack(spacing: 6) {
                     exposureLockButton
@@ -590,9 +742,9 @@ private struct SettingsToolbar: View {
 
     private func settingsToolbarRow(compact: Bool) -> some View {
         HStack(spacing: compact ? 4 : 6) {
-            formatSwitch(compact: compact)
+            formatButton
             flashSwitch
-            locationSwitch
+            if !isLockedCapture { locationSwitch }
             exposureLockButton
             Spacer(minLength: 0)
             resetButton
@@ -604,6 +756,7 @@ private struct SettingsToolbar: View {
             Image(systemName: locationEnabled ? "location.fill" : "location")
                 .font(controlFont.weight(.semibold))
                 .foregroundStyle(locationEnabled ? accent : .secondary)
+                .rotationEffect(rotation)
                 .frame(width: controlPillHeight, height: controlPillHeight)
                 .background {
                     if locationEnabled {
@@ -625,6 +778,7 @@ private struct SettingsToolbar: View {
             Image(systemName: isLocked ? "lock.fill" : "lock.open")
                 .font(controlFont.weight(.semibold))
                 .foregroundStyle(isLocked ? accent : .secondary)
+                .rotationEffect(rotation)
                 .frame(width: controlPillHeight, height: controlPillHeight)
                 .background {
                     if isLocked {
@@ -642,49 +796,31 @@ private struct SettingsToolbar: View {
     }
 
     private var resetButton: some View {
-        Button(action: camera.resetSettings) {
-            Image(systemName: "arrow.counterclockwise")
-                .font(controlFont.weight(.semibold))
+        let resetNumbering: (() -> Void)? = isLockedCapture ? nil : { camera.resetFileNumbering() }
+        return CameraResetButton(size: controlPillHeight, rotation: rotation, resetCamera: camera.resetSettings,
+                                 resetFileNumbering: resetNumbering)
+    }
+
+    private var formatButton: some View {
+        let nextFormat = state.nextPhotoFormat
+        return Button(action: camera.cyclePhotoFormat) {
+            Text(state.photoFormat.label)
+                .font(CameraTypography.control.weight(.semibold))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .padding(.horizontal, 4)
+                .rotationEffect(rotation)
                 .frame(width: controlPillHeight, height: controlPillHeight)
+                .background { Circle().fill(accent.opacity(0.16)).padding(3) }
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
-        .accessibilityLabel("Reset all camera settings")
-        .accessibilityHint("Selects RAW, turns off the flash, restores autofocus and auto exposure, and sets exposure compensation to zero.")
-    }
-
-    private func formatSwitch(compact: Bool) -> some View {
-        HStack(spacing: 0) {
-            ForEach(RAWFormat.allCases, id: \.self) { format in
-                let selected = state.rawFormat == format
-                Button {
-                    camera.selectFormat(format)
-                } label: {
-                    Text(format.label)
-                        .font(CameraTypography.control.weight(.semibold))
-                        .foregroundStyle(selected ? accent : .primary)
-                        .padding(.horizontal, compact ? 4 : 9)
-                        .frame(minWidth: controlPillHeight)
-                        .frame(height: controlPillHeight)
-                        .background {
-                            if selected {
-                                Capsule().fill(accent.opacity(0.16)).padding(3)
-                            }
-                        }
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(format.label)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .disabled(format == .proRAW && !state.supportsProRAW)
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-        .glassEffect(.regular.interactive())
-        .accessibilityElement(children: .contain)
+        .disabled(!state.canAdjust || nextFormat == nil)
         .accessibilityLabel("Capture format")
-        .disabled(!state.canAdjust)
+        .accessibilityValue(state.photoFormat.title)
+        .accessibilityHint(nextFormat.map { "Switches to \($0.title)." } ?? "")
     }
 
     private var flashSwitch: some View {
@@ -694,6 +830,7 @@ private struct SettingsToolbar: View {
             Image(systemName: state.flashEnabled ? "bolt.fill" : "bolt.slash")
                 .font(controlFont.weight(.semibold))
                 .foregroundStyle(state.flashEnabled ? accent : .secondary)
+                .rotationEffect(rotation)
                 .frame(width: controlPillHeight, height: controlPillHeight)
                 .background {
                     if state.flashEnabled {
@@ -707,6 +844,66 @@ private struct SettingsToolbar: View {
         .disabled(!state.canAdjust || (!state.flashAvailable && !state.flashEnabled))
         .accessibilityLabel("Flash")
         .accessibilityValue(state.flashEnabled ? (state.flashAvailable ? "On" : "On, unavailable") : "Off")
+    }
+}
+
+private struct CameraResetButton: View {
+    let size: CGFloat
+    let rotation: Angle
+    let resetCamera: () -> Void
+    let resetFileNumbering: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var confirmsFileReset = false
+    @State private var resetCount = 0
+    @State private var highlightsReset = false
+    private let spinDuration = 0.22
+
+    var body: some View {
+        Button {
+            highlightsReset = true
+            resetCount += 1
+            resetCamera()
+        } label: {
+            Image(systemName: "arrow.counterclockwise")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(highlightsReset ? Color("AccentColor") : Color.primary)
+                .rotationEffect(.degrees(-360 * Double(resetCount)))
+                .animation(reduceMotion ? nil : .timingCurve(0.12, 0.64, 0.22, 1, duration: spinDuration),
+                           value: resetCount)
+                .rotationEffect(rotation)
+                .frame(width: size, height: size)
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .task(id: resetCount) {
+            guard highlightsReset else { return }
+            try? await Task.sleep(for: .seconds(spinDuration))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                highlightsReset = false
+            }
+        }
+        .contextMenu {
+            if resetFileNumbering != nil {
+                Button("Reset File Numbering", systemImage: "number") {
+                    confirmsFileReset = true
+                }
+            }
+        }
+        .alert("Reset file numbering?", isPresented: $confirmsFileReset) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset") { resetFileNumbering?() }
+        } message: {
+            Text("The next photo starts at 0000. Existing photos keep their filenames.")
+        }
+        .accessibilityLabel("Reset all camera settings")
+        .accessibilityHint("Restores the default camera settings.")
+        .accessibilityActions {
+            if resetFileNumbering != nil {
+                Button("Reset File Numbering") { confirmsFileReset = true }
+            }
+        }
     }
 }
 
@@ -739,15 +936,33 @@ private struct SettingsControlsMotion: ViewModifier, Animatable {
 
     func body(content: Content) -> some View {
         let fraction = min(max(expansion, 0), 1)
-        // Fit the controls in the portion of the glass above the pinned readout.
         content
-            .scaleEffect(fraction, anchor: .bottom)
-            .opacity(fraction * fraction)
+            .scaleEffect(x: 0.6 + 0.4 * settingsWidthFraction(fraction), y: 1, anchor: .bottom)
+            .mask {
+                GeometryReader { geometry in
+                    let visible = geometry.size.height * fraction
+                    let fade = min(18, visible / 2, geometry.size.height - visible)
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade)
+                        Rectangle().fill(.white).frame(height: visible - fade)
+                    }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                }
+            }
+            .opacity(min(fraction * 2.4, 1))
     }
+}
+
+// Give the controls horizontal room early while the glass follows the full vertical pull.
+private func settingsWidthFraction(_ expansion: CGFloat) -> CGFloat {
+    let remaining = 1 - expansion
+    return 1 - remaining * remaining * remaining
 }
 
 private struct SettingsCardLayout: Layout {
     var expansion: CGFloat
+    var readoutHeight: CGFloat
 
     var animatableData: CGFloat {
         get { expansion }
@@ -759,15 +974,14 @@ private struct SettingsCardLayout: Layout {
         let readout = subviews[1].sizeThatFits(panelProposal)
         let panel = subviews[0].sizeThatFits(panelProposal)
         let fraction = min(max(expansion, 0), 1)
-        return CGSize(width: readout.width + (max(readout.width, panel.width) - readout.width) * fraction,
-                      height: readout.height + panel.height * fraction)
+        return CGSize(width: readout.width + (max(readout.width, panel.width) - readout.width) * settingsWidthFraction(fraction),
+                      height: readoutHeight + panel.height * fraction)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let panelProposal = proposedPanelSize(proposal)
-        let readout = subviews[1].sizeThatFits(panelProposal)
         // The readout stays pinned to the bottom as the glass expands above it.
-        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.maxY - readout.height),
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.maxY - readoutHeight),
                           anchor: .bottom, proposal: panelProposal)
         subviews[1].place(at: CGPoint(x: bounds.midX, y: bounds.maxY),
                           anchor: .bottom, proposal: panelProposal)

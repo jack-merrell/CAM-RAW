@@ -14,6 +14,7 @@ struct CameraScale: UIViewRepresentable {
     let resetLabel: String
     let onReset: () -> Void
     var accessibilityHint: String?
+    var onEditingChanged: ((Bool) -> Void)?
 
     func makeUIView(context: Context) -> CameraDialView {
         let dial = CameraDialView()
@@ -34,6 +35,7 @@ struct CameraScale: UIViewRepresentable {
         dial.accessibilityHint = accessibilityHint
         dial.onReset = onReset
         dial.onAdjust = adjust
+        dial.onEditingChanged = onEditingChanged
         if validRange {
             let interval = notchStep ?? step
             dial.tickStep = min((interval ?? span / 20) / span, 1)
@@ -41,6 +43,10 @@ struct CameraScale: UIViewRepresentable {
             dial.majorTickInterval = interval != nil ? 3 : 5
             dial.updatePosition(value.isFinite ? (value - range.lowerBound) / span : 0)
         }
+    }
+
+    static func dismantleUIView(_ dial: CameraDialView, coordinator: ()) {
+        dial.cancelEditing()
     }
 
     private func adjust(_ position: Double) {
@@ -55,6 +61,7 @@ struct CameraScale: UIViewRepresentable {
 final class CameraDialView: UIControl, UIGestureRecognizerDelegate {
     var onAdjust: ((Double) -> Void)?
     var onReset: (() -> Void)?
+    var onEditingChanged: ((Bool) -> Void)?
 
     var tickStep = 0.05 {
         didSet { if tickStep != oldValue { setNeedsDisplay() } }
@@ -147,18 +154,32 @@ final class CameraDialView: UIControl, UIGestureRecognizerDelegate {
         switch gesture.state {
         case .began:
             isDragging = true
+            onEditingChanged?(true)
             tickFeedback.prepare()
             fallthrough
         case .changed, .ended:
             let ticks = Double(gesture.translation(in: self).x / tickSpacing) * direction
             gesture.setTranslation(.zero, in: self)
             move(to: position - ticks * tickStep)
-            if gesture.state == .ended { isDragging = false }
+            if gesture.state == .ended { finishDragging() }
         case .cancelled, .failed:
-            isDragging = false
+            finishDragging()
         default:
             break
         }
+    }
+
+    private func finishDragging() {
+        guard isDragging else { return }
+        isDragging = false
+        onEditingChanged?(false)
+    }
+
+    func cancelEditing() {
+        guard isDragging else { return }
+        isDragging = false
+        let notify = onEditingChanged
+        DispatchQueue.main.async { notify?(false) }
     }
 
     @objc private func resetTapped() { _ = performReset() }

@@ -11,30 +11,46 @@ struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     let device: AVCaptureDevice?
     let framing: CameraFraming
+    let showsGrid: Bool
     let showsLevel: Bool
+    let magnifiesFocus: Bool
+    let lastTapFocusPoint: CGPoint?
+    let reduceMotion: Bool
     let canFocus: Bool
     let onFocus: (CGPoint) -> Void
-    let onSettingsDrag: ((SettingsDragEvent) -> Void)?
+    let onPreviewingChanged: (Bool) -> Void
+    let configureFocusPreview: (FocusPreviewRenderer, Bool, CGFloat) -> Void
 
     func makeUIView(context: Context) -> PreviewView {
-        let view = PreviewView()
+        let view = PreviewView(configureFocusPreview: configureFocusPreview)
         view.previewLayer.session = session
+        view.observePreview(onPreviewingChanged)
         return view
+    }
+
+    static func dismantleUIView(_ view: PreviewView, coordinator: ()) {
+        view.detachFocusPreview()
+        view.stopObservingPreview()
     }
 
     func updateUIView(_ view: PreviewView, context: Context) {
         view.pointSelected = canFocus ? onFocus : nil
-        view.settingsPan.onDrag = onSettingsDrag
         view.setDevice(device, framing: framing)
+        view.setFocusMagnified(magnifiesFocus, at: lastTapFocusPoint, animated: !reduceMotion)
+        view.setGridVisible(showsGrid)
         view.setLevelVisible(showsLevel)
     }
 }
 
 final class PreviewView: UIView {
     let previewLayer = AVCaptureVideoPreviewLayer()
+    private var focusPreviewLayer: AVSampleBufferDisplayLayer?
+    private var focusRenderer: FocusPreviewRenderer?
     var pointSelected: ((CGPoint) -> Void)?
-    let settingsPan = SettingsPanRecognizer()
 
+    private let focusWindow = CALayer()
+    private let focusContentLayer = CALayer()
+    private let configureFocusPreview: (FocusPreviewRenderer, Bool, CGFloat) -> Void
     private let thirdsGrid = CAShapeLayer()
     private let levelGuide = CAShapeLayer()
     private let focusReticle = CAShapeLayer()
@@ -45,11 +61,17 @@ final class PreviewView: UIView {
     private var isLevel = false
     private weak var currentDevice: AVCaptureDevice?
     private var rotation: AVCaptureDevice.RotationCoordinator?
-    private var observations: [NSKeyValueObservation] = []
+    private var captureRotationObservation: NSKeyValueObservation?
+    private var previewObservation: NSKeyValueObservation?
+    private var focusPreviewObservation: (any NSObjectProtocol)?
+    private var focusMagnificationPoint: CGPoint?
+    private var animatesFocusWindow = true
 
-    init() {
+    init(configureFocusPreview: @escaping (FocusPreviewRenderer, Bool, CGFloat) -> Void) {
+        self.configureFocusPreview = configureFocusPreview
         super.init(frame: .zero)
         backgroundColor = .black
+        clipsToBounds = true
         previewLayer.videoGravity = .resizeAspect
         layer.addSublayer(previewLayer)
         thirdsGrid.fillColor = nil
@@ -60,35 +82,150 @@ final class PreviewView: UIView {
         levelGuide.lineCap = .round
         levelGuide.isHidden = true
         layer.addSublayer(levelGuide)
+        focusWindow.masksToBounds = true
+        focusWindow.cornerRadius = 6
+        focusWindow.cornerCurve = .continuous
+        focusWindow.borderColor = levelAccent
+        focusWindow.borderWidth = 1.5
+        focusWindow.opacity = 0
+        layer.addSublayer(focusWindow)
+        focusWindow.addSublayer(focusContentLayer)
         configureFocusReticle()
         layer.addSublayer(focusReticle)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
-        addGestureRecognizer(settingsPan)
     }
 
     required init?(coder: NSCoder) { fatalError("Use init()") }
+
+    func observePreview(_ onChange: @escaping (Bool) -> Void) {
+        previewObservation = previewLayer.observe(\.isPreviewing, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.previewObservation != nil else { return }
+                onChange(self.previewLayer.isPreviewing)
+            }
+        }
+    }
+
+    func stopObservingPreview() {
+        previewObservation = nil
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         previewLayer.frame = bounds
+        updateFocusWindow(animated: false)
         let scale = max(traitCollection.displayScale, 1)
+        let guideLineWidth = 3 / scale
         thirdsGrid.frame = bounds
         thirdsGrid.contentsScale = scale
         thirdsGrid.lineWidth = 2 / scale
         thirdsGrid.path = thirdsGridPath()
         levelGuide.position = CGPoint(x: bounds.midX, y: bounds.midY)
         levelGuide.contentsScale = scale
-        levelGuide.lineWidth = 3 / scale
+        levelGuide.lineWidth = guideLineWidth
         focusReticle.contentsScale = scale
-        focusReticle.lineWidth = 2 / scale
+        focusReticle.lineWidth = guideLineWidth
         CATransaction.commit()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
         updateLevelMotion()
+    }
+
+    func setGridVisible(_ visible: Bool) {
+        thirdsGrid.isHidden = !visible
+    }
+
+    func setFocusMagnified(_ magnified: Bool, at tapPoint: CGPoint?, animated: Bool) {
+        guard magnified != (focusMagnificationPoint != nil) else { return }
+        if magnified {
+            guard let device = currentDevice else { return }
+            let autofocusPoint = device.isFocusPointOfInterestSupported ? device.focusPointOfInterest : nil
+            focusMagnificationPoint = tapPoint ?? autofocusPoint ?? CGPoint(x: 0.5, y: 0.5)
+            focusReticle.removeAllAnimations()
+            attachFocusPreview()
+        } else {
+            focusMagnificationPoint = nil
+            detachFocusPreview()
+        }
+        animatesFocusWindow = animated
+        updateFocusWindow(animated: magnified && animated)
+    }
+
+    private func attachFocusPreview() {
+        // Each drag gets a fresh layer so the window cannot show a frame from the last drag.
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resizeAspect
+        focusPreviewLayer = layer
+        focusRenderer = FocusPreviewRenderer(layer: layer)
+        focusContentLayer.addSublayer(layer)
+        focusPreviewObservation = NotificationCenter.default.addObserver(
+            forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange, object: layer, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.updateFocusWindow(animated: self.animatesFocusWindow)
+            }
+        }
+        setFocusPreviewActive(true)
+    }
+
+    func detachFocusPreview() {
+        setFocusPreviewActive(false)
+        if let focusPreviewObservation {
+            NotificationCenter.default.removeObserver(focusPreviewObservation)
+        }
+        focusPreviewObservation = nil
+        focusPreviewLayer?.removeFromSuperlayer()
+        focusPreviewLayer = nil
+        focusRenderer = nil
+    }
+
+    private func setFocusPreviewActive(_ active: Bool) {
+        guard let focusRenderer else { return }
+        configureFocusPreview(focusRenderer, active, previewLayer.connection?.videoRotationAngle ?? 90)
+    }
+
+    private func updateFocusWindow(animated: Bool) {
+        guard let focusMagnificationPoint, let focusPreviewLayer, !bounds.isEmpty else {
+            setFocusWindowVisible(false, animated: animated)
+            return
+        }
+        let point = previewLayer.layerPointConverted(fromCaptureDevicePoint: focusMagnificationPoint)
+        let window = FocusMagnification.window(in: bounds, at: point)
+        let image = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        focusWindow.frame = window
+        focusContentLayer.bounds = previewLayer.bounds
+        focusContentLayer.position = CGPoint(x: window.width / 2, y: window.height / 2)
+        focusPreviewLayer.frame = focusContentLayer.bounds
+        focusContentLayer.setAffineTransform(FocusMagnification.transform(
+            viewport: previewLayer.bounds, image: image, focus: point, windowSize: window.size
+        ))
+        CATransaction.commit()
+        setFocusWindowVisible(focusPreviewLayer.isReadyForDisplay, animated: animated)
+    }
+
+    private func setFocusWindowVisible(_ visible: Bool, animated: Bool) {
+        let opacity: Float = visible ? 1 : 0
+        guard focusWindow.opacity != opacity else { return }
+        let current = focusWindow.presentation()?.opacity ?? focusWindow.opacity
+        focusWindow.removeAnimation(forKey: "focusWindowOpacity")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        focusWindow.opacity = opacity
+        CATransaction.commit()
+        if animated {
+            let transition = CABasicAnimation(keyPath: "opacity")
+            transition.fromValue = current
+            transition.duration = 0.15
+            transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            focusWindow.add(transition, forKey: "focusWindowOpacity")
+        }
     }
 
     func setLevelVisible(_ visible: Bool) {
@@ -114,7 +251,8 @@ final class PreviewView: UIView {
 
     private func updateLevel(gravity: CMAcceleration) {
         // Use the nearest portrait or landscape axis. Roll becomes unreliable with the phone flat.
-        let roll = atan2(-gravity.x, -gravity.y).remainder(dividingBy: .pi / 2)
+        let deviceRoll = atan2(-gravity.x, -gravity.y)
+        let roll = deviceRoll.remainder(dividingBy: .pi / 2)
         let degrees = abs(roll) * 180 / .pi
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -135,6 +273,7 @@ final class PreviewView: UIView {
         path.addLines(between: [CGPoint(x: 20 - dx, y: 9 - dy), CGPoint(x: 20 + dx, y: 9 + dy)])
         path.addLines(between: [CGPoint(x: 34, y: 9), CGPoint(x: 38, y: 9)])
         levelGuide.path = path
+        levelGuide.setAffineTransform(CGAffineTransform(rotationAngle: deviceRoll - roll))
         levelGuide.strokeColor = isLevel ? levelAccent : levelWhite
         levelGuide.isHidden = false
     }
@@ -175,40 +314,35 @@ final class PreviewView: UIView {
             applyRotation(framing: framing)
             return
         }
+        setFocusMagnified(false, at: nil, animated: false)
         currentDevice = device
         setNeedsLayout()
         focusReticle.removeAllAnimations()
-        observations.removeAll()
+        captureRotationObservation = nil
         rotation = nil
         guard let device else { return }
         let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
         rotation = coordinator
-        observations = [
-            coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) {
-                [weak self, weak framing] _, _ in
-                DispatchQueue.main.async {
-                    guard let framing else { return }
-                    self?.applyRotation(framing: framing)
-                }
-            },
-            coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) {
-                [weak self, weak framing] _, _ in
-                DispatchQueue.main.async {
-                    guard let framing else { return }
-                    self?.applyRotation(framing: framing)
-                }
+        captureRotationObservation = coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) {
+            [weak self, weak framing] _, _ in
+            DispatchQueue.main.async {
+                guard let framing else { return }
+                self?.applyRotation(framing: framing)
             }
-        ]
+        }
         applyRotation(framing: framing)
     }
 
     private func applyRotation(framing: CameraFraming) {
         guard let rotation else { return }
         framing.captureAngle = rotation.videoRotationAngleForHorizonLevelCapture
-        let previewAngle = rotation.videoRotationAngleForHorizonLevelPreview
+        // The viewfinder stays aligned to the phone while saved photos follow gravity.
+        let previewAngle = rotation.videoRotationAngleRelative(toDeviceOrientation: .portrait)
         if let connection = previewLayer.connection, connection.isVideoRotationAngleSupported(previewAngle),
            connection.videoRotationAngle != previewAngle {
             connection.videoRotationAngle = previewAngle
+            if focusMagnificationPoint != nil { setFocusPreviewActive(true) }
+            updateFocusWindow(animated: false)
         }
     }
 
@@ -239,6 +373,38 @@ final class PreviewView: UIView {
         fade.keyTimes = [0, 0.68, 1]
         fade.duration = 1
         focusReticle.add(fade, forKey: "focusFeedback")
+    }
+}
+
+enum FocusMagnification {
+    static func window(in viewport: CGRect, at focus: CGPoint) -> CGRect {
+        let width = viewport.width * 0.5
+        let height = viewport.height * 0.5
+        let inset = min(8, min(width, height) / 2)
+        let x = focus.x.isFinite ? focus.x : viewport.midX
+        let y = focus.y.isFinite ? focus.y : viewport.midY
+        return CGRect(x: min(max(x - width / 2, viewport.minX + inset), viewport.maxX - width - inset),
+                      y: min(max(y - height / 2, viewport.minY + inset), viewport.maxY - height - inset),
+                      width: width, height: height)
+    }
+
+    static func transform(viewport: CGRect, image: CGRect, focus: CGPoint, windowSize: CGSize) -> CGAffineTransform {
+        let scale: CGFloat = 2.5
+        let image = image.isEmpty || image.isInfinite ? viewport : image
+        let x = offset(center: viewport.midX, size: windowSize.width, focus: focus.x,
+                       lower: image.minX, upper: image.maxX, scale: scale)
+        let y = offset(center: viewport.midY, size: windowSize.height, focus: focus.y,
+                       lower: image.minY, upper: image.maxY, scale: scale)
+        return CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: x, ty: y)
+    }
+
+    private static func offset(center: CGFloat, size: CGFloat, focus: CGFloat,
+                               lower: CGFloat, upper: CGFloat, scale: CGFloat) -> CGFloat {
+        let minimum = size / 2 - (upper - center) * scale
+        let maximum = -size / 2 - (lower - center) * scale
+        guard minimum <= maximum else { return (minimum + maximum) / 2 }
+        let desired = focus.isFinite ? (center - focus) * scale : 0
+        return min(max(desired, minimum), maximum)
     }
 }
 
@@ -305,7 +471,7 @@ final class SettingsPanRecognizer: UIPanGestureRecognizer, UIGestureRecognizerDe
 }
 
 struct SettingsPanGesture: UIGestureRecognizerRepresentable {
-    let onDrag: (SettingsDragEvent) -> Void
+    let onDrag: ((SettingsDragEvent) -> Void)?
 
     func makeUIGestureRecognizer(context: Context) -> SettingsPanRecognizer {
         let pan = SettingsPanRecognizer()

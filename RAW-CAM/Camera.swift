@@ -35,23 +35,56 @@ enum RearLens: String, CaseIterable {
     }
 }
 
-enum RAWFormat: String, CaseIterable {
-    case bayer = "BAYER"
-    case proRAW = "PRORAW"
+enum PhotoFormat: String, CaseIterable {
+    case bayer, proRAW, heic, jpg
 
-    var title: String { self == .bayer ? "Bayer RAW" : "Apple ProRAW" }
-    var label: String { self == .bayer ? "RAW" : "ProRAW" }
+    var title: String {
+        switch self {
+        case .bayer: "Bayer RAW"
+        case .proRAW: "Apple ProRAW"
+        case .heic: "HEIC"
+        case .jpg: "JPEG"
+        }
+    }
 
-    func matches(_ pixelFormat: OSType) -> Bool {
+    var label: String {
+        switch self {
+        case .bayer: "RAW"
+        case .proRAW: "ProR"
+        case .heic: "HEIC"
+        case .jpg: "JPG"
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .bayer, .proRAW: "dng"
+        case .heic: "heic"
+        case .jpg: "jpg"
+        }
+    }
+
+    var isRAW: Bool { self == .bayer || self == .proRAW }
+
+    var encoding: (codec: AVVideoCodecType, container: AVFileType)? {
+        switch self {
+        case .bayer, .proRAW: nil
+        case .heic: (.hevc, .heic)
+        case .jpg: (.jpeg, .jpg)
+        }
+    }
+
+    func matchesRAWPixelFormat(_ pixelFormat: OSType) -> Bool {
         switch self {
         case .bayer: AVCapturePhotoOutput.isBayerRAWPixelFormat(pixelFormat)
         case .proRAW: AVCapturePhotoOutput.isAppleProRAWPixelFormat(pixelFormat)
+        case .heic, .jpg: false
         }
     }
 }
 
 struct SavedPhoto: Equatable {
-    let format: RAWFormat
+    let format: PhotoFormat
     let width: Int32
     let height: Int32
 
@@ -64,7 +97,7 @@ struct SavedPhoto: Equatable {
 
 enum CameraStatus: Equatable {
     case starting, ready, switching, switchingFormat, resetting, capturing, saving
-    case saved(SavedPhoto)
+    case saved(SavedPhoto, inPhotos: Bool)
     case cameraPermission, photosPermission, unavailable, interrupted, flashUnavailable
     case failure(String), saveFailed(String)
 
@@ -171,20 +204,25 @@ struct CameraState {
     var lens: RearLens?
     var device: AVCaptureDevice?
     var controls: LensControls?
-    var rawFormat: RAWFormat = .bayer
-    var supportsProRAW = false
+    var photoFormat: PhotoFormat = .bayer
+    var photoFormats: [PhotoFormat] = []
     var flashEnabled = false
     var flashAvailable = false
     var exposure = Exposure(iso: 0, duration: 0, aperture: 0)
     var manualExposure: Exposure?
     var ev: Double = 0
     var focus: Double?
+    var lastTapFocusPoint: CGPoint?
     var adjustingExposure = false
     var adjustingFocus = false
 
     var exposureIsLocked: Bool { manualExposure != nil }
     var canShoot: Bool { status.canCapture && device != nil && !adjustingExposure && !adjustingFocus }
     var canAdjust: Bool { device != nil && status.canCapture }
+    var nextPhotoFormat: PhotoFormat? {
+        guard photoFormats.count > 1, let index = photoFormats.firstIndex(of: photoFormat) else { return nil }
+        return photoFormats[(index + 1) % photoFormats.count]
+    }
     var nextLens: RearLens? {
         guard lenses.count > 1, let lens, let index = lenses.firstIndex(of: lens) else { return nil }
         return lenses[(index + 1) % lenses.count]
@@ -195,24 +233,31 @@ struct CameraState {
 final class CameraModel: ObservableObject {
     @Published private(set) var state = CameraState()
     let framing = CameraFraming()
-    private let engine = CameraEngine()
+    private let engine: CameraEngine
 
     var session: AVCaptureSession { engine.session }
 
-    init() {
+    init(lockedCaptureFolder: URL? = nil) {
+        engine = CameraEngine(lockedCaptureFolder: lockedCaptureFolder)
         engine.onChange = { [weak self] state in
             self?.state = state
         }
     }
 
     func setActive(_ active: Bool) { engine.setActive(active) }
+    func restartPreview() { engine.restartPreview() }
+    func setFocusPreview(_ renderer: FocusPreviewRenderer, active: Bool, angle: CGFloat) {
+        engine.setFocusPreview(renderer, active: active, angle: angle)
+    }
+    func setLockedPhotographerCredit(_ credit: String?) { engine.setLockedPhotographerCredit(credit) }
     func cycleLens() { engine.cycleLens() }
-    func selectFormat(_ format: RAWFormat) { engine.selectFormat(format) }
+    func cyclePhotoFormat() { engine.cyclePhotoFormat() }
     func setFlashEnabled(_ enabled: Bool) { engine.setFlashEnabled(enabled) }
     func toggleAutoExposure() { engine.toggleAutoExposure() }
     func useAutoExposure() { engine.useAutoExposure() }
     func useAutoFocus() { engine.useAutoFocus() }
     func resetSettings() { engine.resetSettings() }
+    func resetFileNumbering() { engine.resetFileNumbering() }
     func setEV(_ ev: Double) { engine.setEV(ev) }
     func setISO(_ iso: Double) { engine.setISO(iso) }
     func setShutter(_ seconds: Double) { engine.setShutter(seconds) }
@@ -224,14 +269,45 @@ final class CameraModel: ObservableObject {
     func discardUnsavedShot() { engine.discardUnsavedShot() }
 }
 
+final class FocusPreviewRenderer: @unchecked Sendable {
+    private let synchronizer = AVSampleBufferRenderSynchronizer()
+    let receiver: AVSampleBufferVideoRenderer.Receiver
+
+    init(layer: AVSampleBufferDisplayLayer) {
+        receiver = synchronizer.sampleBufferReceiver(adding: layer.sampleBufferRenderer)
+    }
+}
+
+private final class FocusPreviewStream: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    // The delegate and renderer are both accessed on the camera queue.
+    var renderer: FocusPreviewRenderer?
+    var rotationAngle: CGFloat = 90
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let receiver = renderer?.receiver, sampleBuffer.isValid,
+              CMSampleBufferDataIsReady(sampleBuffer), sampleBuffer.numSamples == 1 else { return }
+        var sample = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sampleBuffer)
+        sample.sampleProperties[0].attachments.displayImmediately = true
+        if case .cancelledDueToFlushRequiredToResume = receiver.enqueueImmediately(sample) {
+            receiver.flush()
+        }
+    }
+}
+
 private final class CameraEngine: @unchecked Sendable {
     let session = AVCaptureSession()
     var onChange: (@MainActor (CameraState) -> Void)?
 
+    private static let photoFormatKey = "preferredPhotoFormat"
     private let queue = DispatchQueue(label: "com.jackmerrell.rawcam.camera", qos: .userInitiated)
     private let output = AVCapturePhotoOutput()
     private let log = Logger(subsystem: "com.jackmerrell.rawcam", category: "Capture")
     private let fileSequence = PhotoFileSequence()
+    private let focusOutput = AVCaptureVideoDataOutput()
+    private let focusStream = FocusPreviewStream()
+    private let lockedCaptureFolder: URL?
+    private var lockedPhotographerCredit: String?
     private var input: AVCaptureDeviceInput?
     private var lenses: [RearLens: AVCaptureDevice] = [:]
     private var state = CameraState()
@@ -244,7 +320,7 @@ private final class CameraEngine: @unchecked Sendable {
     private var startedLensDiscovery = false
     private var interrupted = false
     private var actionInFlight = false
-    private var captureDelegate: RAWCaptureDelegate?
+    private var captureDelegate: PhotoCaptureDelegate?
     private var flashPreviewSettings: FlashPreviewSettings?
     private var pendingShot: Shot?
     private var pendingReset: SettingsReset?
@@ -285,7 +361,8 @@ private final class CameraEngine: @unchecked Sendable {
         let location: CLLocation?
     }
 
-    init() {
+    init(lockedCaptureFolder: URL?) {
+        self.lockedCaptureFolder = lockedCaptureFolder
         let center = NotificationCenter.default
         sessionObservers = [
             center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) {
@@ -327,6 +404,17 @@ private final class CameraEngine: @unchecked Sendable {
                 if self.session.isRunning { self.session.stopRunning() }
                 self.clearAdjustmentsForPendingReset()
             }
+        }
+    }
+
+    func restartPreview() {
+        queue.async {
+            guard self.isActive, !self.interrupted, !self.session.isInterrupted,
+                  !self.actionInFlight, self.pendingShot == nil, self.pendingReset == nil,
+                  self.state.status == .starting || self.state.status == .ready else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.setStatus(.starting)
+            self.startIfAuthorized()
         }
     }
 
@@ -418,9 +506,16 @@ private final class CameraEngine: @unchecked Sendable {
             guard let device = AVCaptureDevice.default(lens.deviceType, for: .video, position: .back),
                   replaceInput(with: device), pixelFormat(for: .bayer) != nil else { continue }
 
+            configureFocusOutput()
             lenses[lens] = device
             state.lenses = [lens]
-            configureLens(lens, device: device)
+            if configureLens(lens, device: device),
+               lockedCaptureFolder == nil,
+               let savedValue = UserDefaults.standard.string(forKey: Self.photoFormatKey),
+               let format = PhotoFormat(rawValue: savedValue),
+               preparePhotoFormat(format, on: device) {
+                state.photoFormat = format
+            }
             return
         }
 
@@ -475,15 +570,65 @@ private final class CameraEngine: @unchecked Sendable {
         let previous = input
         if let previous { session.removeInput(previous) }
         guard session.canAddInput(candidate) else {
-            if let previous, session.canAddInput(previous) { session.addInput(previous) }
+            if let previous, session.canAddInput(previous) {
+                session.addInput(previous)
+                applyFocusPreviewConnection()
+            }
             else { input = nil }
             session.commitConfiguration()
             return false
         }
         session.addInput(candidate)
         input = candidate
+        applyFocusPreviewConnection()
         session.commitConfiguration()
         return true
+    }
+
+    private func configureFocusOutput() {
+        guard session.canAddOutput(focusOutput) else { return }
+        let supportsProRAW = output.isAppleProRAWSupported
+        focusOutput.alwaysDiscardsLateVideoFrames = true
+        session.beginConfiguration()
+        session.addOutput(focusOutput)
+        // The focus inset only needs frames when the photographer moves the focus dial.
+        if focusOutput.isDeferredStartSupported { focusOutput.isDeferredStartEnabled = true }
+        applyFocusPreviewConnection()
+        session.commitConfiguration()
+        if pixelFormat(for: .bayer) == nil || (supportsProRAW && !output.isAppleProRAWSupported) {
+            session.beginConfiguration()
+            session.removeOutput(focusOutput)
+            session.commitConfiguration()
+        } else {
+            focusOutput.setSampleBufferDelegate(focusStream, queue: queue)
+        }
+    }
+
+    func setFocusPreview(_ renderer: FocusPreviewRenderer, active: Bool, angle: CGFloat) {
+        queue.async {
+            if active {
+                if let previous = self.focusStream.renderer, previous !== renderer {
+                    previous.receiver.flush()
+                }
+                self.focusStream.renderer = renderer
+                self.focusStream.rotationAngle = angle
+            } else {
+                guard self.focusStream.renderer === renderer else { return }
+                self.focusStream.renderer = nil
+                renderer.receiver.flush()
+            }
+            self.applyFocusPreviewConnection()
+        }
+    }
+
+    private func applyFocusPreviewConnection() {
+        guard let connection = focusOutput.connection(with: .video) else { return }
+        let active = focusStream.renderer != nil
+        let angle = focusStream.rotationAngle
+        if active, connection.videoRotationAngle != angle, connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+        if connection.isEnabled != active { connection.isEnabled = active }
     }
 
     private func clearInput() {
@@ -496,27 +641,58 @@ private final class CameraEngine: @unchecked Sendable {
         state.device = nil
         state.lens = nil
         state.controls = nil
-        state.supportsProRAW = false
+        state.photoFormats = []
         state.flashAvailable = false
         deviceObservations.removeAll()
     }
 
-    private func pixelFormat(for format: RAWFormat) -> OSType? {
-        output.availableRawPhotoPixelFormatTypes.first(where: format.matches)
+    private func pixelFormat(for format: PhotoFormat) -> OSType? {
+        output.availableRawPhotoPixelFormatTypes.first(where: format.matchesRAWPixelFormat)
     }
 
-    func selectFormat(_ format: RAWFormat) {
+    private func supportsEncoding(codec: AVVideoCodecType, container: AVFileType) -> Bool {
+        output.availablePhotoFileTypes.contains(container)
+            && output.availablePhotoCodecTypes.contains(codec)
+            && output.supportedPhotoCodecTypes(for: container).contains(codec)
+    }
+
+    private func refreshPhotoFormats() {
+        state.photoFormats = PhotoFormat.allCases.filter { format in
+            if let encoding = format.encoding {
+                return supportsEncoding(codec: encoding.codec, container: encoding.container)
+            }
+            return format == .bayer ? pixelFormat(for: .bayer) != nil : output.isAppleProRAWSupported
+        }
+    }
+
+    private func preparePhotoFormat(_ format: PhotoFormat, on device: AVCaptureDevice) -> Bool {
+        guard state.photoFormats.contains(format) else { return false }
+        guard format == .proRAW else { return true }
+        let available = configureProRAW(on: device)
+        refreshPhotoFormats()
+        if !available { state.photoFormats.removeAll { $0 == .proRAW } }
+        return available
+    }
+
+    private func selectPhotoFormat(_ format: PhotoFormat) {
+        state.photoFormat = format
+        if lockedCaptureFolder == nil {
+            UserDefaults.standard.set(format.rawValue, forKey: Self.photoFormatKey)
+        }
+    }
+
+    func cyclePhotoFormat() {
         queue.async {
-            guard self.state.canAdjust, self.state.rawFormat != format, self.session.isRunning,
-                  !self.session.isInterrupted, let device = self.input?.device else { return }
+            guard self.state.canAdjust, self.session.isRunning, !self.session.isInterrupted,
+                  let format = self.state.nextPhotoFormat, let device = self.input?.device else { return }
             if format == .proRAW {
                 self.setStatus(.switchingFormat)
-                guard self.configureProRAW(on: device) else {
-                    self.setStatus(.failure("Apple ProRAW is unavailable for this camera setup."))
-                    return
-                }
             }
-            self.state.rawFormat = format
+            guard self.preparePhotoFormat(format, on: device) else {
+                self.setStatus(.failure("\(format.title) is unavailable for this camera setup."))
+                return
+            }
+            self.selectPhotoFormat(format)
             self.refreshFlashAvailability()
             self.setStatus(.ready)
         }
@@ -567,6 +743,12 @@ private final class CameraEngine: @unchecked Sendable {
         }
     }
 
+    func resetFileNumbering() {
+        queue.async {
+            if self.lockedCaptureFolder == nil { self.fileSequence.reset() }
+        }
+    }
+
     func resetSettings() {
         queue.async {
             guard self.state.canAdjust, self.isActive, self.session.isRunning, !self.session.isInterrupted else { return }
@@ -575,6 +757,15 @@ private final class CameraEngine: @unchecked Sendable {
     }
 
     private func requestReset(_ reset: SettingsReset) {
+        // A reset supersedes manual adjustments that haven't reached the sensor yet.
+        if reset != .autoFocus {
+            exposureRevision += 1
+            state.adjustingExposure = false
+        }
+        if reset != .autoExposure {
+            focusRevision += 1
+            state.adjustingFocus = false
+        }
         pendingReset = reset
         setStatus(.resetting)
         finishPendingReset()
@@ -624,19 +815,21 @@ private final class CameraEngine: @unchecked Sendable {
         }
 
         guard configureLens(lens, device: device) else { return }
-        let formatAvailable = state.rawFormat != .proRAW || configureProRAW(on: device)
+        let format = state.photoFormat
+        let formatAvailable = preparePhotoFormat(format, on: device)
         refreshFlashAvailability()
         if formatAvailable {
             setStatus(.ready)
         } else {
-            state.rawFormat = .bayer
-            setStatus(.failure("Apple ProRAW is unavailable on this lens. Bayer RAW selected."))
+            state.photoFormat = .bayer
+            setStatus(.failure("\(format.title) is unavailable on this lens. Bayer RAW selected."))
         }
     }
 
     @discardableResult
     private func configureLens(_ lens: RearLens, device: AVCaptureDevice, restoringDefaults: Bool = false) -> Bool {
         let priorManualExposure = state.manualExposure
+        let changedDevice = state.device !== device
         exposureRevision += 1
         focusRevision += 1
         state.adjustingFocus = false
@@ -644,7 +837,7 @@ private final class CameraEngine: @unchecked Sendable {
         state.device = device
         state.lens = lens
         state.controls = LensControls(device: device)
-        state.supportsProRAW = output.isAppleProRAWSupported
+        refreshPhotoFormats()
         refreshFlashAvailability()
 
         let configured = configure(device) {
@@ -663,22 +856,24 @@ private final class CameraEngine: @unchecked Sendable {
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
             if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
-            }
-            if restoringDefaults {
-                device.setExposureTargetBias(0, completionHandler: nil)
+                if restoringDefaults {
+                    enableAutoExposure(on: device, bias: 0)
+                } else {
+                    device.exposureMode = .continuousAutoExposure
+                }
             }
         }
-        observeDevice(of: device)
+        if changedDevice { observeDevice(of: device) }
         guard configured else { return false }
 
         state.focus = nil
+        state.lastTapFocusPoint = nil
         state.manualExposure = nil
         updateExposure(device, publishChange: false)
         if restoringDefaults {
             automaticEV = 0
             state.ev = 0
-            state.rawFormat = .bayer
+            selectPhotoFormat(.bayer)
             state.flashEnabled = false
         } else if var exposure = priorManualExposure, state.controls?.canSetExposure == true {
             exposure.aperture = device.lensAperture
@@ -780,14 +975,24 @@ private final class CameraEngine: @unchecked Sendable {
             return
         }
         let bias = min(max(automaticEV, controls.ev.lowerBound), controls.ev.upperBound)
-        guard configure(device, changes: {
-            device.exposureMode = .continuousAutoExposure
-            device.setExposureTargetBias(Float(bias), completionHandler: nil)
-        }) else { return }
+        guard configure(device, changes: { enableAutoExposure(on: device, bias: Float(bias)) }) else { return }
         state.manualExposure = nil
         state.ev = bias
         updateExposure(device, publishChange: false)
         setStatus(.ready)
+    }
+
+    private func enableAutoExposure(on device: AVCaptureDevice, bias: Float) {
+        device.exposureMode = .continuousAutoExposure
+        // A long manual exposure can leave the preview running at a slower frame cadence.
+        if !device.isAutoVideoFrameRateEnabled {
+            device.activeVideoMinFrameDuration = .invalid
+            device.activeVideoMaxFrameDuration = .invalid
+        }
+        device.setExposureTargetBias(bias) { [weak self, weak device] _ in
+            guard let device else { return }
+            self?.exposureChanged(on: device)
+        }
     }
 
     func useAutoFocus() {
@@ -845,7 +1050,7 @@ private final class CameraEngine: @unchecked Sendable {
     }
 
     @discardableResult
-    private func applyManualExposure(_ requested: Exposure) -> Bool {
+    private func applyManualExposure(_ requested: Exposure, restoringAfterFlash: Bool = false) -> Bool {
         guard let device = state.device, let controls = state.controls, controls.canSetExposure else { return false }
         let format = device.activeFormat
         let iso = min(max(requested.iso, format.minISO), format.maxISO)
@@ -869,8 +1074,10 @@ private final class CameraEngine: @unchecked Sendable {
                 self.queue.async {
                     guard self.exposureRevision == revision else { return }
                     self.state.adjustingExposure = false
-                    self.updateExposure(device, publishChange: false)
-                    self.state.manualExposure = self.state.exposure
+                    if !restoringAfterFlash {
+                        self.updateExposure(device, publishChange: false)
+                        self.state.manualExposure = self.state.exposure
+                    }
                     if self.pendingReset == nil { self.publish() }
                     else { self.finishPendingReset() }
                 }
@@ -879,7 +1086,9 @@ private final class CameraEngine: @unchecked Sendable {
         guard applied else { return false }
         exposureRevision = revision
         state.adjustingExposure = true
-        state.manualExposure = Exposure(iso: iso, duration: time.seconds, aperture: aperture ?? device.lensAperture)
+        if !restoringAfterFlash {
+            state.manualExposure = Exposure(iso: iso, duration: time.seconds, aperture: aperture ?? device.lensAperture)
+        }
         publish()
         return true
     }
@@ -905,6 +1114,7 @@ private final class CameraEngine: @unchecked Sendable {
                 self.focusRevision += 1
                 self.state.adjustingFocus = false
                 self.state.focus = nil
+                self.state.lastTapFocusPoint = point
                 self.publish()
             }
         }
@@ -945,6 +1155,10 @@ private final class CameraEngine: @unchecked Sendable {
     }
 
     private func withPhotosAccess(_ authorized: @escaping () -> Void) {
+        if lockedCaptureFolder != nil {
+            authorized()
+            return
+        }
         switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
         case .authorized, .limited:
             authorized()
@@ -967,7 +1181,7 @@ private final class CameraEngine: @unchecked Sendable {
     private func finishWithoutPhotosAccess() {
         actionInFlight = false
         if pendingShot != nil {
-            setStatus(.saveFailed("Allow RAW-CAM to add photos in Settings, then retry."))
+            setStatus(.saveFailed("Allow RAW to add photos in Settings, then retry."))
         } else {
             setStatus(.photosPermission)
         }
@@ -979,9 +1193,10 @@ private final class CameraEngine: @unchecked Sendable {
             setStatus(.interrupted)
             return
         }
-        let format = state.rawFormat
-        guard !session.isInterrupted, let rawFormat = pixelFormat(for: format), let connection = output.connection(with: .video),
-              let device = state.device, device.videoZoomFactor == 1, connection.videoScaleAndCropFactor == 1 else {
+        let format = state.photoFormat
+        guard !session.isInterrupted, let connection = output.connection(with: .video),
+              let device = state.device, device.videoZoomFactor == 1, connection.videoScaleAndCropFactor == 1,
+              let settings = photoSettings(for: format) else {
             actionInFlight = false
             setStatus(.failure("\(format.title) is unavailable for the current camera setup."))
             return
@@ -995,7 +1210,6 @@ private final class CameraEngine: @unchecked Sendable {
             return
         }
 
-        let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
         let shotLocation = location.flatMap { $0.fix.isRecentPhotoLocation ? $0 : nil }
         let gps = shotLocation?.gpsMetadata
         if let gps {
@@ -1006,14 +1220,16 @@ private final class CameraEngine: @unchecked Sendable {
             flashPreviewSettings = FlashPreviewSettings(device: device, state: state)
         }
         switch format {
-        case .bayer:
+        case .bayer, .heic, .jpg:
             settings.photoQualityPrioritization = .speed
         case .proRAW:
             settings.maxPhotoDimensions = output.maxPhotoDimensions
             settings.photoQualityPrioritization = .balanced
         }
         let modes = CaptureModes(format: format, exposureLocked: state.exposureIsLocked, manualFocus: state.focus != nil)
-        let delegate = RAWCaptureDelegate(metadata: RAWMetadata(modes: modes, gps: gps)) { [weak self] result in
+        let photographerCredit = lockedCaptureFolder != nil ? lockedPhotographerCredit : Self.photographerCredit()
+        let metadata = PhotoMetadata(modes: modes, gps: gps, photographerCredit: photographerCredit)
+        let delegate = PhotoCaptureDelegate(format: format, metadata: metadata) { [weak self] result in
             guard let self else { return }
             self.queue.async { self.captureFinished(result, modes: modes, location: shotLocation?.fix) }
         }
@@ -1021,19 +1237,32 @@ private final class CameraEngine: @unchecked Sendable {
         output.capturePhoto(with: settings, delegate: delegate)
     }
 
-    private func captureFinished(_ result: Result<RAWCapture, Error>, modes: CaptureModes, location: CLLocation?) {
+    private func photoSettings(for format: PhotoFormat) -> AVCapturePhotoSettings? {
+        if let encoding = format.encoding {
+            guard supportsEncoding(codec: encoding.codec, container: encoding.container) else { return nil }
+            return AVCapturePhotoSettings(rawPixelFormatType: 0, rawFileType: nil,
+                                          processedFormat: [AVVideoCodecKey: encoding.codec],
+                                          processedFileType: encoding.container)
+        }
+        guard let rawPixelFormat = pixelFormat(for: format) else { return nil }
+        return AVCapturePhotoSettings(rawPixelFormatType: rawPixelFormat)
+    }
+
+    private func captureFinished(_ result: Result<PhotoCapture, Error>, modes: CaptureModes, location: CLLocation?) {
         captureDelegate = nil
         restoreFlashPreview()
         switch result {
         case .success(let capture):
-            let filename = modes.filename(sequence: fileSequence.reserve(), flashFired: capture.flashFired)
+            let filename = lockedCaptureFolder.map {
+                LockedPhotoFile(folder: $0, suffix: modes.filenameSuffix(flashFired: capture.flashFired)).url.lastPathComponent
+            } ?? modes.filename(sequence: fileSequence.reserve(), flashFired: capture.flashFired)
             let photo = SavedPhoto(format: modes.format, width: capture.width, height: capture.height)
             pendingShot = Shot(data: capture.data, filename: filename, photo: photo, location: location)
             savePendingShot()
         case .failure(let error):
             actionInFlight = false
-            log.error("RAW capture failed: \(error.localizedDescription, privacy: .public)")
-            setStatus(.failure("The camera couldn’t capture a RAW photo. Try again."))
+            log.error("Photo capture failed: \(error.localizedDescription, privacy: .public)")
+            setStatus(.failure("The camera couldn’t capture a \(modes.format.label) photo. Try again."))
         }
     }
 
@@ -1050,15 +1279,7 @@ private final class CameraEngine: @unchecked Sendable {
             if device.isExposurePointOfInterestSupported, device.exposurePointOfInterest != preview.exposurePoint {
                 device.exposurePointOfInterest = preview.exposurePoint
             }
-            if let exposure = preview.manualExposure {
-                let aperture = state.controls?.apertureRange == nil
-                    ? AVCaptureDevice.currentLensAperture : exposure.aperture
-                let duration = CMTime(seconds: exposure.duration, preferredTimescale: 1_000_000_000)
-                if device.activeFormat.supportsExposureModeCustom(lensAperture: aperture, duration: duration, iso: exposure.iso) {
-                    device.setExposureModeCustom(lensAperture: aperture, duration: duration, iso: exposure.iso,
-                                                 completionHandler: nil)
-                }
-            } else if device.exposureMode != preview.exposureMode,
+            if preview.manualExposure == nil, device.exposureMode != preview.exposureMode,
                       device.isExposureModeSupported(preview.exposureMode) {
                 device.exposureMode = preview.exposureMode
             }
@@ -1077,7 +1298,13 @@ private final class CameraEngine: @unchecked Sendable {
         } catch {
             log.error("Could not restore the camera after flash: \(error.localizedDescription, privacy: .public)")
         }
-        exposureChanged(on: device)
+
+        if let exposure = preview.manualExposure {
+            // Wait for the requested exposure to reach the sensor before accepting another shot.
+            applyManualExposure(exposure, restoringAfterFlash: true)
+        } else {
+            exposureChanged(on: device)
+        }
     }
 
     func retrySave() {
@@ -1100,9 +1327,13 @@ private final class CameraEngine: @unchecked Sendable {
     private func savePendingShot() {
         guard let shot = pendingShot else { return }
         setStatus(.saving)
+        if let lockedCaptureFolder {
+            saveLockedShot(shot, in: lockedCaptureFolder)
+            return
+        }
         let options = PHAssetResourceCreationOptions()
         options.originalFilename = shot.filename
-        options.contentType = UTType(filenameExtension: "dng")
+        options.contentType = UTType(filenameExtension: shot.photo.format.fileExtension)
         PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: .photo, data: shot.data, options: options)
@@ -1114,32 +1345,79 @@ private final class CameraEngine: @unchecked Sendable {
                 if success {
                     self.pendingShot = nil
                     self.log.notice("Saved \(shot.filename, privacy: .public) to Photos")
-                    self.setStatus(self.interrupted ? .interrupted : .saved(shot.photo))
+                    self.setStatus(self.interrupted ? .interrupted : .saved(shot.photo, inPhotos: true))
                 } else {
                     if let error {
                         self.log.error("Photos import failed: \(error.localizedDescription, privacy: .public)")
                     }
-                    self.setStatus(.saveFailed("The original DNG is still available to retry."))
+                    self.setStatus(.saveFailed("The original photo is still available to retry."))
                 }
             }
         }
     }
+
+    private func saveLockedShot(_ shot: Shot, in folder: URL) {
+        let file = LockedPhotoFile(url: folder.appendingPathComponent(shot.filename))
+        do {
+            // Preserve a fallback before handing the file to Photos. PhotoKit removes it on success.
+            try shot.data.write(to: file.url, options: .atomic)
+        } catch {
+            actionInFlight = false
+            log.error("Lock Screen capture could not be saved: \(error.localizedDescription, privacy: .public)")
+            setStatus(.saveFailed("The original photo is still available to retry."))
+            return
+        }
+        pendingShot = nil
+
+        let access = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        guard access == .authorized || access == .limited else {
+            finishLockedSave(shot.photo, inPhotos: false)
+            return
+        }
+        let photo = shot.photo
+        Task {
+            let savedToPhotos: Bool
+            do {
+                try await file.saveToPhotos(named: file.timestampedName)
+                savedToPhotos = true
+            } catch {
+                log.error("Lock Screen Photos save deferred: \(error.localizedDescription, privacy: .public)")
+                savedToPhotos = false
+            }
+            queue.async { self.finishLockedSave(photo, inPhotos: savedToPhotos) }
+        }
+    }
+
+    private func finishLockedSave(_ photo: SavedPhoto, inPhotos: Bool) {
+        actionInFlight = false
+        setStatus(interrupted ? .interrupted : .saved(photo, inPhotos: inPhotos))
+    }
+
+    static func photographerCredit() -> String? {
+        UserDefaults.standard.string(forKey: "photographerCredit")?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func setLockedPhotographerCredit(_ credit: String?) {
+        queue.async { self.lockedPhotographerCredit = credit }
+    }
 }
 
-private struct RAWCapture {
+private struct PhotoCapture {
     let data: Data
     let width: Int32
     let height: Int32
     let flashFired: Bool
 }
 
-private final class RAWCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private enum Failure: Error { case missingRAWData }
-    private let metadata: RAWMetadata
-    private let completion: (Result<RAWCapture, Error>) -> Void
-    private var capture: Result<RAWCapture, Error>?
+private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
+    private enum Failure: Error { case missingPhotoData }
+    private let format: PhotoFormat
+    private let metadata: PhotoMetadata
+    private let completion: (Result<PhotoCapture, Error>) -> Void
+    private var capture: Result<PhotoCapture, Error>?
 
-    init(metadata: RAWMetadata, completion: @escaping (Result<RAWCapture, Error>) -> Void) {
+    init(format: PhotoFormat, metadata: PhotoMetadata, completion: @escaping (Result<PhotoCapture, Error>) -> Void) {
+        self.format = format
         self.metadata = metadata
         self.completion = completion
     }
@@ -1147,9 +1425,9 @@ private final class RAWCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         if let error {
             capture = .failure(error)
-        } else if photo.isRawPhoto, let data = photo.fileDataRepresentation(with: metadata) ?? photo.fileDataRepresentation() {
-            let dimensions = photo.resolvedSettings.rawPhotoDimensions
-            capture = .success(RAWCapture(data: data, width: dimensions.width, height: dimensions.height,
+        } else if photo.isRawPhoto == format.isRAW, let data = photo.fileDataRepresentation(with: metadata) ?? photo.fileDataRepresentation() {
+            let dimensions = format.isRAW ? photo.resolvedSettings.rawPhotoDimensions : photo.resolvedSettings.photoDimensions
+            capture = .success(PhotoCapture(data: data, width: dimensions.width, height: dimensions.height,
                                           flashFired: photo.resolvedSettings.isFlashEnabled))
         }
     }
@@ -1158,7 +1436,7 @@ private final class RAWCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate 
         if let error {
             completion(.failure(error))
         } else {
-            completion(capture ?? .failure(Failure.missingRAWData))
+            completion(capture ?? .failure(Failure.missingPhotoData))
         }
     }
 }

@@ -8,19 +8,39 @@
 			<key>Type</key>
 			<string>PSGroupSpecifier</string>
 			<key>Title</key>
-			<string>File Naming</string>
-			<key>FooterText</key>
-			<string>The next photo starts at 0000. The switch turns off after the reset. Existing photos keep their filenames.</string>
+			<string>Viewfinder</string>
 		</dict>
 		<dict>
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
-			<string>Reset File Numbering</string>
+			<string>Grid</string>
 			<key>Key</key>
-			<string>resetFileNumbering</string>
+			<string>showsGrid</string>
 			<key>DefaultValue</key>
-			<false/>
+			<true/>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSGroupSpecifier</string>
+			<key>Title</key>
+			<string>Metadata</string>
+			<key>FooterText</key>
+			<string>This name is saved in new photos. Leave it blank to omit the credit.</string>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSTextFieldSpecifier</string>
+			<key>Title</key>
+			<string>Photographer Credit</string>
+			<key>Key</key>
+			<string>photographerCredit</string>
+			<key>DefaultValue</key>
+			<string></string>
+			<key>AutocapitalizationType</key>
+			<string>Words</string>
+			<key>AutocorrectionType</key>
+			<string>No</string>
 		</dict>
 	</array>
 </dict>
